@@ -1,0 +1,11 @@
+[package]
+name = "airlock_common"
+version = "0.1.0"
+edition = "2021"
+description = "Shared configuration and path helpers for AIRLOCK."
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+directories = "5.0"
+

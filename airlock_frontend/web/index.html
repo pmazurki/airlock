@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0a0d14" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f3f5f9" media="(prefers-color-scheme: light)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Airlock">
+  <meta name="format-detection" content="telephone=no">
+  <meta name="referrer" content="no-referrer">
+  <title>Airlock</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <link rel="stylesheet" href="app.css?v=__AIRLOCK_V__">
+  <script type="module" src="app.js?v=__AIRLOCK_V__"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="top-in">
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+        <rect class="logo-bg" x="1" y="1" width="30" height="30" rx="9"/>
+        <path class="logo-shackle" d="M11 14.5V12a5 5 0 0 1 10 0v2.5"/>
+        <rect class="logo-body" x="8.5" y="14" width="15" height="11" rx="3.2"/>
+        <circle class="logo-hole" cx="16" cy="18.8" r="1.6"/>
+        <rect class="logo-hole" x="15.25" y="19.4" width="1.5" height="3.2" rx=".75"/>
+      </svg>
+      <span class="brand">Airlock</span>
+      <span class="host"><span class="host-dot"></span><span id="host"></span></span>
+    </div>
+  </header>
+  <main class="wrap">
+    <div id="app">
+      <div class="center"><div class="spinner"></div><p class="lead">Loading…</p></div>
+    </div>
+  </main>
+</body>
+</html>

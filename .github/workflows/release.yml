@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install wasm-pack
+        run: cargo install wasm-pack --locked
+      - name: Build wasm assets
+        run: |
+          # out-dir is relative to the crate, so ../static lands in the repo root.
+          wasm-pack build airlock_frontend --release --target web --out-dir ../static
+          rm -f static/.gitignore static/package.json static/README.md static/*.d.ts
+          cp airlock_frontend/web/* static/
+          # Cache-busting: every release gets distinct JS/CSS/WASM URLs (see web/app.js).
+          sed -i "s/__AIRLOCK_V__/${GITHUB_REF_NAME}/g" static/index.html static/app.js
+      - name: Upload static assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: airlock-static
+          path: static
+
+  build-release:
+    runs-on: ${{ matrix.os }}
+    needs: build-wasm
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: linux-x86_64
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            artifact: linux-arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: macos-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: macos-arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: windows-x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Download wasm assets
+        uses: actions/download-artifact@v4
+        with:
+          name: airlock-static
+          path: static
+
+      - name: Install cross toolchain (linux arm64)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build binaries
+        run: cargo build --release --bin airlock_cli --bin airlockd
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/airlock-${{ matrix.artifact }}
+          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
+            cp target/release/airlock_cli.exe dist/airlock-${{ matrix.artifact }}/airlock.exe
+            cp target/release/airlockd.exe dist/airlock-${{ matrix.artifact }}/airlockd.exe
+          else
+            cp target/release/airlock_cli dist/airlock-${{ matrix.artifact }}/airlock
+            cp target/release/airlockd dist/airlock-${{ matrix.artifact }}/airlockd
+          fi
+          cp -r static dist/airlock-${{ matrix.artifact }}/static
+
+          cd dist
+          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
+            7z a airlock-${{ matrix.artifact }}.zip airlock-${{ matrix.artifact }}
+          else
+            tar -czf airlock-${{ matrix.artifact }}.tar.gz airlock-${{ matrix.artifact }}
+          fi
+
+      - name: Checksums
+        shell: bash
+        run: |
+          cd dist
+          if ls *.tar.gz 1> /dev/null 2>&1; then
+            shasum -a 256 *.tar.gz > SHA256SUMS.txt
+          fi
+          if ls *.zip 1> /dev/null 2>&1; then
+            shasum -a 256 *.zip >> SHA256SUMS.txt
+          fi
+
+      - name: Publish to public repo release
+        uses: softprops/action-gh-release@v1
+        with:
+          repository: ${{ secrets.PUBLIC_RELEASE_REPO }}
+          token: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+          tag_name: ${{ github.ref_name }}
+          name: Airlock ${{ github.ref_name }}
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt

@@ -1,0 +1,22 @@
+[Unit]
+Description=AIRLOCK privileged access daemon
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/local/bin/airlockd
+Restart=on-failure
+Environment="AIRLOCK_DB_PATH=/var/lib/airlock/airlock.db"
+Environment="AIRLOCK_SOCKET_PATH=/run/airlock.sock"
+Environment="AIRLOCK_TARGET_USER=us"
+# Master key is delivered via file descriptor 0 opened by StandardInput.
+# Replace /etc/airlock/master.key with your sealed secret path or use LoadCredential.
+StandardInput=file:/etc/airlock/master.key
+Environment="AIRLOCK_MASTER_KEY_FD=0"
+RuntimeDirectory=airlock
+RuntimeDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target

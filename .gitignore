@@ -1,0 +1,19 @@
+# Build artifacts
+target/
+static/
+airlock_frontend/static/
+
+# Local runtime data
+airlock.db
+.env
+
+# Temp caches
+tmp/
+
+# OS/editor
+.DS_Store
+*.swp
+*.tmp
+
+# Release packages
+dist/
