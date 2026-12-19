@@ -145,7 +145,7 @@ airlock admin approve 42 --for 30m
 
 ### Access Control
 - **Authentication**: WebAuthn/FIDO2 with user verification
-- **Authorization**: Per-request approval, or a cached session per alias and user (covers any command for that alias while open)
+- **Authorization**: Per-request approval, or a cached session bound to the alias, user and exact command (any other command asks again)
 - **Sessions**: Time-limited, RAM only, revocable with `airlock admin revoke`
 
 ### Isolation

@@ -35,7 +35,8 @@ airlock:   starts cli5 with CF_API_TOKEN in its environment only
 
 ## Keep in mind
 
-- Approve single requests by default. `--for 30m` approves **every** command using that
-  alias for 30 minutes, not just the one you saw — see `THREAT_MODEL.md`.
+- Approve single requests by default. `--for 30m` pre-approves repeats of **exactly the
+  command you saw** for 30 minutes; any other command asks again. If that command runs a
+  script the agent can edit, the agent controls what runs — see `THREAT_MODEL.md`.
 - An approved command can print its own environment. Read the command line before you approve.
 - Run `airlock admin revoke` when you are done.

@@ -104,7 +104,8 @@ enum AdminCommand {
     Approve {
         /// Identifier of the queued request.
         request_id: u64,
-        /// Optional session duration (e.g. 5m, 1h). When set, approval is cached.
+        /// Optional session duration (e.g. 5m, 1h). When set, the approval is cached
+        /// for this exact command (same alias, user and arguments) only.
         #[arg(long = "for")]
         ttl: Option<String>,
     },
@@ -657,9 +658,14 @@ async fn handle_status() -> Result<()> {
         match read_response(&mut stream).await? {
             DaemonResponse::SessionList { sessions } => {
                 let mut table = Table::new();
-                table.add_row(row!["Alias", "UID", "Expires In (s)"]);
+                table.add_row(row!["Alias", "UID", "Command", "Expires In (s)"]);
                 for session in sessions {
-                    table.add_row(row![session.alias, session.uid, session.expires_in_secs]);
+                    table.add_row(row![
+                        session.alias,
+                        session.uid,
+                        session.command,
+                        session.expires_in_secs
+                    ]);
                 }
                 table.printstd();
                 return Ok(());

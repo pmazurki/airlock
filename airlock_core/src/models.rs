@@ -100,6 +100,9 @@ pub struct WrappedDekRow {
 pub struct SessionStatus {
     pub alias: String,
     pub uid: u32,
+    /// The exact command this session is bound to (argv joined for display).
+    #[serde(default)]
+    pub command: String,
     pub expires_in_secs: u64,
 }
 

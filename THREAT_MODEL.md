@@ -55,14 +55,21 @@ Requests that are not approved time out after 10 minutes.
 
 ## Session cache — read this
 
-`airlock admin approve <id> --for 30m` caches approval for **the alias and the calling
-UID**, not for the command. While the window is open, any process of that user can run
-*any* command with that alias's Tier A secrets without a new prompt.
+`airlock admin approve <id> --for 30m` caches approval for **the alias, the calling UID
+and the exact command** you approved: the same argv, argument by argument. While the
+window is open, that user can repeat that exact command without a new prompt. Any other
+command, even with the same alias, goes back to the approval queue. Approvals for
+export, import and `generate` never open a session.
 
 Consequences:
 
 - Keep windows short. There is currently no upper limit enforced on `--for`.
-- An agent with an open window can run `airlock run <alias> -- env` and read the values.
+- The binding is to the command line, not to what it runs. Approving
+  `airlock run <alias> -- ./deploy.sh` caches that line; if the agent can edit
+  `deploy.sh`, it can change what runs inside the window. The same applies to
+  `sh -c` with a script that reads files or variables the agent controls.
+- Never approve a window for a command that can print its environment
+  (`env`, `printenv`, a shell), because every repeat of it is pre-approved.
 - `airlock admin revoke [alias]` ends cached sessions immediately; `airlock admin status`
   lists them. Sessions live in daemon memory only and disappear on restart.
 - Use Tier C for secrets where every use must be confirmed.
@@ -100,7 +107,6 @@ Consequences:
 
 ## Known gaps (planned work)
 
-- Bind session approval to a command (or command prefix), not only to the alias.
 - Enforce a maximum session length.
 - A persistent, tamper-evident audit log (today the daemon logs requests via `tracing`).
 - Optional output redaction for known secret values.

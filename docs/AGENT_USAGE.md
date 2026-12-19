@@ -18,7 +18,7 @@ airlock run <alias> ─► queues request ──────► 🔔 notificatio
 
 - **The secret never enters the agent's own environment** — only the approved child process receives it. That process *can* read (and print) it, so read the command line before approving. See `THREAT_MODEL.md`.
 - **Tier C (PRF)**: every use requires Touch ID (no cache — by design).
-- **Tier A (master)**: the session can be cached (`--for 30m`), Touch ID once per window — the window covers any command for that alias.
+- **Tier A (master)**: the session can be cached (`--for 30m`), Touch ID once per window — the window covers only repeats of the exact command you approved.
 
 ## Prerequisites (must be running, otherwise `run` will hang)
 
