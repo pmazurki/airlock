@@ -1,0 +1,330 @@
+/* Airlock — glass layer (iOS / macOS 27 look), loaded after app.css.
+ *
+ * Follows Apple's Human Interface Guidelines as far as the web allows:
+ * - content first; controls float above it on a translucent material
+ *   (backdrop blur + saturation, a light rim that catches the light, soft depth);
+ * - one spacing unit (--gap) used on every side, so floating elements line up
+ *   symmetrically with the content column;
+ * - the tab bar is a centred floating capsule within thumb reach;
+ * - capsule buttons (min. 44pt touch target), inset grouped lists, inset sheets;
+ * - system font (SF Pro on Apple devices) with HIG text styles; sizes in rem
+ *   so they follow the browser's text-size setting;
+ * - honours Reduce Transparency, Increase Contrast and Reduce Motion.
+ * Class names are unchanged, so the WASM UI picks this up without code changes.
+ */
+
+:root {
+  /* HIG text styles (pt ≈ px at the default text size) */
+  --fs-large-title: 2.125rem;  /* 34 bold */
+  --fs-title2: 1.375rem;       /* 22 bold */
+  --fs-headline: 1.0625rem;    /* 17 semibold */
+  --fs-body: 1.0625rem;        /* 17 */
+  --fs-subhead: .9375rem;      /* 15 */
+  --fs-footnote: .8125rem;     /* 13 */
+  --fs-caption: .75rem;        /* 12 */
+
+  --sans: system-ui, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  --display: system-ui, -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  /* geometry: one unit everywhere, radii concentric (outer = inner + padding) */
+  --gap: 16px;
+  --col: 640px;                      /* content column */
+  --pad: 6px;                        /* inner padding of floating capsules */
+  --ctrl-h: 44px;                    /* HIG minimum touch target */
+  --r-group: 26px;
+  --r-tile: 10px;
+  --r-sheet: 38px;
+  --r-pill: 999px;
+
+  /* system colours (dark) */
+  --bg: #05060a;
+  --text: #fff;
+  --muted: rgba(235, 235, 245, .62);
+  --faint: rgba(235, 235, 245, .3);
+  --accent: #0a84ff;
+  --indigo: #5e5ce6;
+  --wait: #ff9f0a;
+  --ok: #30d158;
+  --bad: #ff453a;
+  --line: rgba(255, 255, 255, .1);
+  --fill: rgba(255, 255, 255, .08);       /* inputs, code, secondary buttons */
+  --fill-press: rgba(255, 255, 255, .14);
+
+  /* glass material */
+  --glass: rgba(28, 28, 34, .42);
+  --glass-thick: rgba(22, 22, 28, .66);
+  --rim: linear-gradient(160deg, rgba(255, 255, 255, .5), rgba(255, 255, 255, .08) 32%,
+                         rgba(255, 255, 255, .02) 60%, rgba(255, 255, 255, .22));
+  --sheen: linear-gradient(180deg, rgba(255, 255, 255, .09), rgba(255, 255, 255, 0) 46%);
+  --depth: 0 18px 50px rgba(0, 0, 0, .42), 0 2px 6px rgba(0, 0, 0, .25);
+  --blur: blur(30px) saturate(190%) brightness(1.06);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #eef0f6;
+    --text: #000;
+    --muted: rgba(60, 60, 67, .62);
+    --faint: rgba(60, 60, 67, .3);
+    --accent: #007aff;
+    --wait: #c26a00;
+    --ok: #248a3d;
+    --bad: #d70015;
+    --line: rgba(60, 60, 67, .14);
+    --fill: rgba(118, 118, 128, .12);
+    --fill-press: rgba(118, 118, 128, .2);
+    --glass: rgba(255, 255, 255, .5);
+    --glass-thick: rgba(255, 255, 255, .74);
+    --rim: linear-gradient(160deg, rgba(255, 255, 255, .95), rgba(255, 255, 255, .35) 35%,
+                           rgba(255, 255, 255, .15) 60%, rgba(255, 255, 255, .7));
+    --sheen: linear-gradient(180deg, rgba(255, 255, 255, .55), rgba(255, 255, 255, 0) 50%);
+    --depth: 0 14px 40px rgba(20, 30, 60, .14), 0 1px 3px rgba(20, 30, 60, .08);
+  }
+}
+
+/* Glass needs something behind it: a calm backdrop of soft colour fields. */
+html { background: var(--bg); }
+body {
+  font: var(--fs-body)/1.35 var(--sans);
+  letter-spacing: -.012em;
+  -webkit-font-smoothing: antialiased;
+  background:
+    radial-gradient(70% 45% at 12% 4%, color-mix(in srgb, var(--accent) 34%, transparent), transparent 70%),
+    radial-gradient(60% 40% at 92% 26%, color-mix(in srgb, var(--indigo) 30%, transparent), transparent 70%),
+    radial-gradient(70% 45% at 30% 78%, color-mix(in srgb, #64d2ff 14%, transparent), transparent 70%),
+    radial-gradient(60% 40% at 88% 96%, color-mix(in srgb, var(--wait) 12%, transparent), transparent 70%),
+    var(--bg);
+  background-attachment: fixed;
+  min-height: 100dvh;
+}
+
+/* ---------- the material ----------
+ * Two background layers: the tint + a top sheen fill the padding box, and the rim
+ * gradient shows through the 1px transparent border (works with any border-radius). */
+.top, .tabs, .card, .reqs, .secrets, .sheet, .status, .empty {
+  border: 1px solid transparent;
+  background:
+    var(--sheen) padding-box,
+    linear-gradient(var(--glass), var(--glass)) padding-box,
+    var(--rim) border-box;
+  -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
+  box-shadow: var(--depth);
+}
+.sheet {
+  background:
+    var(--sheen) padding-box,
+    linear-gradient(var(--glass-thick), var(--glass-thick)) padding-box,
+    var(--rim) border-box;
+}
+
+/* ---------- layout column: every edge uses --gap ---------- */
+.wrap {
+  max-width: var(--col);
+  padding: var(--gap) calc(var(--gap) + var(--safe-r)) calc(var(--safe-b) + 112px) calc(var(--gap) + var(--safe-l));
+}
+
+/* ---------- header: floating capsule exactly as wide as the content column ---------- */
+.top {
+  position: sticky; z-index: 5;
+  top: calc(var(--safe-t) + 8px);
+  width: calc(min(var(--col), 100%) - 2 * var(--gap) - var(--safe-l) - var(--safe-r));
+  margin: calc(var(--safe-t) + 8px) auto 0;
+  padding: 0;
+  border-radius: var(--r-pill);
+}
+.top-in {
+  max-width: none;
+  padding: var(--pad) calc(var(--pad) + 8px) var(--pad) var(--pad);   /* round logo left, text right: optically equal */
+  gap: 10px;
+  min-height: var(--ctrl-h);
+}
+.logo { width: 32px; height: 32px; }
+.logo-bg { rx: 15px; }                 /* circle inside a capsule = concentric */
+.brand { font: 600 var(--fs-headline)/1 var(--display); letter-spacing: -.022em; }
+.host { font-size: var(--fs-footnote); color: var(--muted); gap: 6px; }
+.host-dot { box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent); }
+
+/* ---------- typography ---------- */
+h2 { font: 700 var(--fs-title2)/1.2 var(--display); letter-spacing: -.024em; }
+.tabview .head h2, .card.login h2 {
+  font: 700 var(--fs-large-title)/1.1 var(--display);
+  letter-spacing: -.032em;
+}
+.head { padding: 0 4px; }
+.lead { font-size: var(--fs-subhead); color: var(--muted); padding: 0 4px; }
+.sheet .lead, .card .lead, .center .lead { padding: 0; }
+.hint { font-size: var(--fs-footnote); }
+.meta > b { font: 600 var(--fs-headline)/1.25 var(--sans); letter-spacing: -.022em; }
+.meta > span { font-size: var(--fs-subhead); }
+.cmd, .cmdfull, code, .input.mono { font-family: var(--mono); letter-spacing: 0; }
+.cmd { font-size: .875rem; }
+
+/* ---------- tab bar: centred floating capsule, equal segments ---------- */
+.tabs {
+  position: fixed; z-index: 6;
+  left: 50%; right: auto; top: auto;
+  transform: translateX(-50%);
+  bottom: calc(var(--safe-b) + var(--gap));
+  display: grid; grid-auto-flow: column; grid-auto-columns: 1fr;
+  gap: 0;
+  width: min(260px, calc(100% - 2 * var(--gap)));
+  margin: 0;
+  padding: var(--pad);
+  border-radius: var(--r-pill);
+}
+.tab {
+  position: relative;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  min-height: 52px;
+  padding: 0 12px;
+  border: 0; border-radius: var(--r-pill);
+  background: transparent; box-shadow: none;
+  color: var(--muted);
+  font: 600 .6875rem/1 var(--sans);     /* 11pt tab labels */
+  letter-spacing: 0;
+  transition: background-color .2s, color .2s;
+}
+.tab.active { color: var(--accent); background: var(--fill-press); box-shadow: none; }
+.tab-ico { font-size: 1.5rem; }
+.tab .count {
+  position: absolute; top: 4px; left: calc(50% + 6px);
+  min-width: 18px; height: 18px; padding: 0 5px; border: 0;
+  border-radius: 9px; background: var(--bad); color: #fff;
+  font: 600 var(--fs-caption)/18px var(--sans); text-align: center;
+}
+
+/* ---------- inset grouped lists ---------- */
+.reqs, .secrets { border-radius: var(--r-group); overflow: hidden; padding: 0; margin: 0; }
+.req, .secret-row {
+  position: relative;
+  padding: 12px var(--gap); gap: 12px;
+  min-height: 62px;
+  background: transparent;
+}
+/* separators start at the text and end at the same inset on the right */
+.req + .req::before, .secret-row + .secret-row::before {
+  left: calc(var(--gap) + 36px + 12px); right: var(--gap);
+  height: .5px; background: var(--line);
+}
+.req:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.req:active { background: var(--fill); }
+
+/* icon tiles: filled rounded squares, white glyph, like Settings */
+.ico {
+  width: 36px; height: 36px; border-radius: var(--r-tile);
+  font-size: 19px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .28), 0 2px 6px rgba(0, 0, 0, .18);
+}
+.req .ico { background: linear-gradient(180deg, #ffb340, var(--wait)); color: #fff; }
+.req:not(.done) .ico::after { display: none; }
+.req.done .ico { background: linear-gradient(180deg, #4cd964, var(--ok)); color: #fff; }
+.secret-row .ico { background: linear-gradient(180deg, #4ca3ff, var(--accent)); color: #fff; }
+.go { color: var(--faint); font-size: 1rem; }
+.req.done .go { color: var(--ok); }
+
+.badge {
+  border-radius: var(--r-pill);
+  font: 600 var(--fs-caption)/1 var(--sans);
+  padding: 5px 10px;
+}
+
+/* ---------- controls ---------- */
+.btn {
+  min-height: 50px;
+  border-radius: var(--r-pill);
+  font: 600 var(--fs-headline)/1 var(--sans);
+  letter-spacing: -.012em;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 82%, #fff), var(--accent));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .3), 0 8px 22px color-mix(in srgb, var(--accent) 32%, transparent);
+  transition: transform .12s ease, filter .12s ease;
+}
+.btn.secondary {
+  background: var(--fill);
+  color: var(--text);
+  box-shadow: inset 0 0 0 .5px var(--line);
+}
+.btn.small { min-height: 34px; padding: 0 16px; font-size: var(--fs-subhead); gap: 4px; }
+.btn:active { transform: scale(.97); }
+.btn-row { gap: 10px; }
+.btn-row .btn, .btn-row .btn:not(.secondary) { flex: 1; }   /* equal halves */
+.link { color: var(--accent); font-size: var(--fs-subhead); }
+
+.input {
+  min-height: 50px;
+  border-radius: 16px;
+  background: var(--fill);
+  border: 1px solid transparent;
+  font-size: var(--fs-body);
+}
+.input:focus { border-color: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent); }
+
+/* ---------- approval sheet: floating, inset by --gap on every side ---------- */
+.overlay {
+  background: rgba(0, 0, 0, .32);
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+  padding: calc(var(--safe-t) + var(--gap)) calc(var(--gap) + var(--safe-r)) calc(var(--safe-b) + var(--gap)) calc(var(--gap) + var(--safe-l));
+}
+.sheet {
+  max-width: 480px;
+  border-radius: var(--r-sheet);
+  padding: 10px 22px 22px;
+}
+.sheet::before {               /* grabber */
+  content: ""; display: block;
+  width: 36px; height: 5px; border-radius: 3px;
+  margin: 0 auto 16px;
+  background: var(--faint);
+}
+.sheet-head { gap: 14px; margin-bottom: 18px; }
+.sheet-head .ico { width: 48px; height: 48px; border-radius: 14px; font-size: 24px; background: linear-gradient(180deg, #ffb340, var(--wait)); color: #fff; }
+.kv { padding: 6px 0; }
+.kv .k { font-size: var(--fs-footnote); color: var(--muted); }
+.cmdfull {
+  margin: 4px 0 0;
+  border-radius: 18px;
+  background: var(--fill);
+  border: 0;
+  padding: 14px 16px;
+  font-size: var(--fs-subhead);
+  white-space: pre-wrap; word-break: break-all;
+}
+.recovery { border-radius: 20px; }
+
+@media (max-width: 600px) {
+  /* app.css turns the sheet into an edge-to-edge bottom sheet; keep it floating and symmetric */
+  .overlay { padding: var(--safe-t) var(--pad) calc(var(--safe-b) + var(--pad)); }
+  .sheet { border-radius: var(--r-sheet); padding: 10px 20px 20px; }
+  .btn-row .btn.secondary { background: var(--fill); color: var(--text); min-height: 50px; }
+}
+
+/* ---------- footer status: small centred pill ---------- */
+.status {
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  width: fit-content; max-width: 100%;
+  margin: var(--gap) auto 0;
+  padding: 8px 16px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-footnote);
+  color: var(--muted);
+}
+.card, .empty { border-radius: var(--r-group); }
+
+/* ---------- accessibility ---------- */
+@media (prefers-reduced-transparency: reduce) {
+  :root { --glass: #1c1c1e; --glass-thick: #1c1c1e; --sheen: linear-gradient(transparent, transparent); }
+  .top, .tabs, .card, .reqs, .secrets, .sheet, .status, .empty {
+    -webkit-backdrop-filter: none; backdrop-filter: none;
+  }
+}
+@media (prefers-reduced-transparency: reduce) and (prefers-color-scheme: light) {
+  :root { --glass: #fff; --glass-thick: #fff; }
+}
+@media (prefers-contrast: more) {
+  :root { --rim: linear-gradient(var(--text), var(--text)); --muted: var(--text); --line: var(--text); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn:active { transform: none; }
+  .tab { transition: none; }
+}
