@@ -66,7 +66,9 @@ airlock admin seal ssh-key File ~/.ssh/id_ed25519
 airlockd &
 
 # Run a command with injected secrets
-airlock run my-api -- curl -H "Authorization: Bearer $API_KEY" https://api.example.com
+# Single quotes matter: $API_KEY must be expanded inside the approved process,
+# not by your current shell (where it is not set).
+airlock run my-api -- sh -c 'curl -H "Authorization: Bearer $API_KEY" https://api.example.com'
 
 # Or with Cloudflare CLI
 airlock run cloudflare -- cli5 zones

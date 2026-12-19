@@ -32,4 +32,3 @@ jobs:
       - run: cargo clippy --workspace --all-targets
       # Tests are run on macOS, the primary platform (system keychain available).
       - run: cargo test --workspace
-        if: runner.os == 'macOS'
