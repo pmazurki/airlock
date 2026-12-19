@@ -900,6 +900,46 @@ async fn handle_import_secrets(
     Ok(())
 }
 
+/// Longest approval session the daemon accepts when no override is set.
+const DEFAULT_MAX_SESSION: Duration = Duration::from_secs(8 * 60 * 60);
+
+/// Maximum `--for` window: `AIRLOCK_MAX_SESSION_SECS` if set and valid, else 8 h.
+/// `0` disables cached sessions entirely (every request needs a passkey).
+fn max_session_length() -> Duration {
+    match std::env::var("AIRLOCK_MAX_SESSION_SECS") {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(secs) => Duration::from_secs(secs),
+            Err(_) => {
+                warn!("ignoring invalid AIRLOCK_MAX_SESSION_SECS={raw:?}, using 8h");
+                DEFAULT_MAX_SESSION
+            }
+        },
+        Err(_) => DEFAULT_MAX_SESSION,
+    }
+}
+
+/// Validates a requested session length against the maximum. A zero request means
+/// "no session". Over-long requests are rejected, not clamped, so the approver
+/// never gets a shorter window than they think they asked for without knowing.
+fn check_session_ttl(
+    requested: Option<Duration>,
+    max: Duration,
+) -> std::result::Result<Option<Duration>, String> {
+    match requested {
+        None => Ok(None),
+        Some(ttl) if ttl.is_zero() => Ok(None),
+        Some(_) if max.is_zero() => {
+            Err("approval sessions are disabled on this daemon (AIRLOCK_MAX_SESSION_SECS=0); approve without --for".into())
+        }
+        Some(ttl) if ttl > max => Err(format!(
+            "--for {}s exceeds the maximum session length of {}s (set AIRLOCK_MAX_SESSION_SECS on the daemon to change it)",
+            ttl.as_secs(),
+            max.as_secs()
+        )),
+        Some(ttl) => Ok(Some(ttl)),
+    }
+}
+
 /// True when an unexpired session exists for exactly this alias, uid and argv.
 fn session_is_valid(
     sessions: &HashMap<SessionKey, Instant>,
@@ -1248,10 +1288,19 @@ async fn handle_admin_action(
                 .get("request_id")
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| anyhow!("missing request_id field"))?;
-            let ttl = req
+            let requested = req
                 .get("ttl_secs")
                 .and_then(|v| v.as_u64())
                 .map(Duration::from_secs);
+            let ttl = match check_session_ttl(requested, max_session_length()) {
+                Ok(ttl) => ttl,
+                Err(msg) => {
+                    let _ = response_tx
+                        .send(DaemonResponse::Error { code: 400, msg })
+                        .await;
+                    return Ok(());
+                }
+            };
             info!("passkey approval requested for #{req_id}");
 
             // `admin generate`: approval = seal with a value generated in the browser.
@@ -3455,5 +3504,43 @@ mod session_binding_tests {
             Instant::now()
         ));
         assert!(sessions.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod session_length_tests {
+    use super::*;
+
+    const MAX: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn accepts_up_to_the_maximum() {
+        let ttl = Some(Duration::from_secs(3600));
+        assert_eq!(check_session_ttl(ttl, MAX), Ok(ttl));
+        let ttl = Some(Duration::from_secs(60));
+        assert_eq!(check_session_ttl(ttl, MAX), Ok(ttl));
+    }
+
+    #[test]
+    fn rejects_longer_than_the_maximum() {
+        let err = check_session_ttl(Some(Duration::from_secs(3601)), MAX).unwrap_err();
+        assert!(err.contains("exceeds the maximum"), "{err}");
+    }
+
+    #[test]
+    fn no_or_zero_request_means_no_session() {
+        assert_eq!(check_session_ttl(None, MAX), Ok(None));
+        assert_eq!(check_session_ttl(Some(Duration::ZERO), MAX), Ok(None));
+    }
+
+    #[test]
+    fn zero_maximum_disables_sessions() {
+        assert!(check_session_ttl(Some(Duration::from_secs(1)), Duration::ZERO).is_err());
+        assert_eq!(check_session_ttl(None, Duration::ZERO), Ok(None));
+    }
+
+    #[test]
+    fn default_maximum_is_eight_hours() {
+        assert_eq!(DEFAULT_MAX_SESSION.as_secs(), 8 * 3600);
     }
 }

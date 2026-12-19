@@ -9,6 +9,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - First public release under the MIT License.
 - `THREAT_MODEL.md`, `SECURITY.md`, `CONTRIBUTING.md`, `examples/codex.md`.
 - CI on Linux and macOS: format, clippy and the full test suite on both.
+- Maximum approval session length: the daemon rejects `admin approve --for` longer
+  than 8 hours by default. Configure with `AIRLOCK_MAX_SESSION_SECS` (`0` disables
+  sessions).
 
 ### Changed
 - **Security:** an approval session (`admin approve --for`) is now bound to the exact

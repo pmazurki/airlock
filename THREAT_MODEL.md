@@ -63,7 +63,9 @@ export, import and `generate` never open a session.
 
 Consequences:
 
-- Keep windows short. There is currently no upper limit enforced on `--for`.
+- Keep windows short. The daemon rejects `--for` longer than 8 hours by default
+  (before any passkey prompt); set `AIRLOCK_MAX_SESSION_SECS` on the daemon to lower
+  or raise it, or `0` to disable sessions entirely.
 - The binding is to the command line, not to what it runs. Approving
   `airlock run <alias> -- ./deploy.sh` caches that line; if the agent can edit
   `deploy.sh`, it can change what runs inside the window. The same applies to
@@ -107,6 +109,5 @@ Consequences:
 
 ## Known gaps (planned work)
 
-- Enforce a maximum session length.
 - A persistent, tamper-evident audit log (today the daemon logs requests via `tracing`).
 - Optional output redaction for known secret values.
