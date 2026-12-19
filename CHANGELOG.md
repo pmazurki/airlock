@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - First public release under the MIT License.
 - `THREAT_MODEL.md`, `SECURITY.md`, `CONTRIBUTING.md`, `examples/codex.md`.
-- CI on Linux and macOS (format, clippy, tests).
+- CI on Linux and macOS: format, clippy and the full test suite on both.
 
 ### Changed
 - Code, UI and documentation translated to English; private deployment details removed.

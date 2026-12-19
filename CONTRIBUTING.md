@@ -14,7 +14,7 @@ Thanks for your interest. Issues and pull requests are welcome.
 ```bash
 cargo fmt --all
 cargo clippy --workspace --all-targets   # must stay warning-free
-cargo test --workspace                   # keychain/WebAuthn tests need macOS
+cargo test --workspace                   # runs on Linux and macOS
 ```
 
 The web UI lives in `airlock_frontend` (Rust → WASM, built with `wasm-pack`).
