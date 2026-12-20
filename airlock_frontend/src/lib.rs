@@ -142,8 +142,37 @@ async fn run_inner(
     opts.set_method("GET");
     opts.set_cache(RequestCache::NoStore);
 
+    take_bridge_token(&window);
+    let ch_headers = web_sys::Headers::new()?;
+    add_bridge_token(&ch_headers)?;
+    opts.set_headers(&ch_headers);
     let request = Request::new_with_str_and_init("/challenge", &opts)?;
-    let resp = ensure_ok(JsFuture::from(window.fetch_with_request(&request)).await?).await?;
+    let raw: Response = JsFuture::from(window.fetch_with_request(&request))
+        .await?
+        .dyn_into()?;
+    if raw.status() == 403 {
+        // One-shot bridge without the code from the link (e.g. a bookmark instead of the terminal link).
+        let (title, lead) = if prefers_polish(&window) {
+            (
+                "Otwórz link z terminala",
+                "Ta strona potrzebuje jednorazowego kodu, który jest w linku wypisanym przez airlock w terminalu.",
+            )
+        } else {
+            (
+                "Open the link from the terminal",
+                "This page needs the one-time code included in the link airlock printed in the terminal.",
+            )
+        };
+        set_html(
+            &body,
+            &format!(
+                "<div class='center'><div class='big-ico bad'><i class='ic ic-lock'></i></div>\
+                 <h2>{title}</h2><p class='lead'>{lead}</p></div>"
+            ),
+        );
+        return Ok(());
+    }
+    let resp = ensure_ok(raw.into()).await?;
     let json = JsFuture::from(resp.json()?).await?;
 
     let mode = js_sys::Reflect::get(&json, &JsValue::from_str("mode"))?
@@ -348,6 +377,7 @@ async fn run_inner(
 
     let headers = web_sys::Headers::new()?;
     headers.set("Content-Type", "application/json")?;
+    add_bridge_token(&headers)?;
     req_opts.set_headers(&headers);
 
     let request = Request::new_with_str_and_init("/verify", &req_opts)?;
@@ -611,6 +641,7 @@ async fn run_seal_mode(
     post_init.set_body(&JsValue::from_str(&post_body));
     let hdrs = web_sys::Headers::new()?;
     hdrs.set("Content-Type", "application/json")?;
+    add_bridge_token(&hdrs)?;
     post_init.set_headers(&hdrs);
     ensure_ok(
         JsFuture::from(
@@ -844,6 +875,7 @@ async fn run_unseal_mode(
     post_init.set_body(&JsValue::from_str(&post_body));
     let hdrs = web_sys::Headers::new()?;
     hdrs.set("Content-Type", "application/json")?;
+    add_bridge_token(&hdrs)?;
     post_init.set_headers(&hdrs);
     ensure_ok(
         JsFuture::from(
@@ -911,6 +943,39 @@ fn build_assertion_json(cred: &JsValue) -> Result<serde_json::Value, JsValue> {
 }
 
 // --- UI: helpers ---
+
+thread_local! {
+    /// Access code of the one-shot bridge (from `#t=` in the link printed in the terminal).
+    static BRIDGE_TOKEN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Takes the code from the URL fragment and removes it from the address bar (history,
+/// screenshots). Accepts only 22-character base64url.
+fn take_bridge_token(window: &web_sys::Window) {
+    let loc = window.location();
+    let hash = loc.hash().unwrap_or_default();
+    let Some(t) = hash.strip_prefix("#t=") else {
+        return;
+    };
+    if t.len() == 22
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        BRIDGE_TOKEN.with(|b| *b.borrow_mut() = Some(t.to_string()));
+    }
+    if let (Ok(h), Ok(path)) = (window.history(), loc.pathname()) {
+        let _ = h.replace_state_with_url(&JsValue::NULL, "", Some(&path));
+    }
+}
+
+/// Adds the bridge code (if any) to the request headers.
+fn add_bridge_token(headers: &web_sys::Headers) -> Result<(), JsValue> {
+    let token = BRIDGE_TOKEN.with(|b| b.borrow().clone());
+    if let Some(t) = token {
+        headers.set("X-Airlock-Bridge", &t)?;
+    }
+    Ok(())
+}
 
 /// Whether the device's first supported language is Polish (otherwise English).
 fn prefers_polish(window: &web_sys::Window) -> bool {
@@ -1112,6 +1177,7 @@ async fn login_finish(window: &web_sys::Window, ch: LoginChallenge) -> Result<St
     post.set_body(&JsValue::from_str(&body));
     let hdrs = web_sys::Headers::new()?;
     hdrs.set("Content-Type", "application/json")?;
+    add_bridge_token(&hdrs)?;
     post.set_headers(&hdrs);
     let resp = ensure_ok(
         JsFuture::from(
@@ -1252,6 +1318,7 @@ async fn run_approve_ceremony(
         post.set_body(&JsValue::from_str(&body));
         let hdrs = web_sys::Headers::new()?;
         hdrs.set("Content-Type", "application/json")?;
+        add_bridge_token(&hdrs)?;
         post.set_headers(&hdrs);
         ensure_ok(
             JsFuture::from(
@@ -2071,6 +2138,7 @@ async fn run_migrate_mode(
     post_init.set_body(&JsValue::from_str(&migrate_submit.to_string()));
     let hdrs = web_sys::Headers::new()?;
     hdrs.set("Content-Type", "application/json")?;
+    add_bridge_token(&hdrs)?;
     post_init.set_headers(&hdrs);
     ensure_ok(
         JsFuture::from(
@@ -2313,6 +2381,7 @@ async fn run_recover_mode(
     post_init.set_body(&JsValue::from_str(&recover_submit.to_string()));
     let hdrs = web_sys::Headers::new()?;
     hdrs.set("Content-Type", "application/json")?;
+    add_bridge_token(&hdrs)?;
     post_init.set_headers(&hdrs);
     ensure_ok(
         JsFuture::from(
@@ -2563,6 +2632,7 @@ async fn run_add_prf_wrap_mode(
     post_init.set_body(&JsValue::from_str(&add_wrap_submit.to_string()));
     let hdrs = web_sys::Headers::new()?;
     hdrs.set("Content-Type", "application/json")?;
+    add_bridge_token(&hdrs)?;
     post_init.set_headers(&hdrs);
     ensure_ok(
         JsFuture::from(

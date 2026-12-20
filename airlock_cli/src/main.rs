@@ -2025,6 +2025,12 @@ fn find_airlockd_binary() -> Result<PathBuf> {
 
 #[derive(Clone)]
 struct LocalAuthState {
+    /// One-time access code for this bridge (128 bits, base64url). It goes only into the
+    /// link printed in the terminal (after `#`), so nobody else on the LAN can read the
+    /// challenge or send the first answer (audit H1).
+    access_token: String,
+    /// Allowed values of the Origin header for `POST /verify`.
+    allowed_origins: Vec<String>,
     options: String,
     mode: String,
     /// Optional JSON-encoded challenge data (SealChallengeData / UnsealChallengeData).
@@ -2055,6 +2061,56 @@ fn bridge_addr() -> String {
     } else {
         format!("127.0.0.1:{BRIDGE_PORT}")
     }
+}
+
+/// Header in which the page sends back the bridge access code.
+const BRIDGE_TOKEN_HEADER: &str = "x-airlock-bridge";
+
+fn new_bridge_token() -> String {
+    let mut b = [0u8; 16];
+    OsRng.fill_bytes(&mut b);
+    base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, b)
+}
+
+fn bridge_allowed_origins() -> Vec<String> {
+    if bridge_lan_mode() {
+        vec![format!("https://{}:{BRIDGE_PORT}", lan_host())]
+    } else {
+        vec![
+            format!("http://localhost:{BRIDGE_PORT}"),
+            format!("http://127.0.0.1:{BRIDGE_PORT}"),
+        ]
+    }
+}
+
+/// Constant-time comparison (the code length is not secret).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Gate for `/challenge` and `/verify` of the one-shot bridge.
+fn check_bridge_request(
+    headers: &axum::http::HeaderMap,
+    expected_token: &str,
+    allowed_origins: Option<&[String]>,
+) -> std::result::Result<(), &'static str> {
+    let token = headers
+        .get(BRIDGE_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing bridge token")?;
+    if !ct_eq(token.as_bytes(), expected_token.as_bytes()) {
+        return Err("wrong bridge token");
+    }
+    if let Some(allowed) = allowed_origins {
+        let origin = headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .ok_or("missing Origin")?;
+        if !allowed.iter().any(|o| o == origin) {
+            return Err("foreign Origin");
+        }
+    }
+    Ok(())
 }
 
 fn bridge_url() -> String {
@@ -2117,12 +2173,15 @@ async fn run_ephemeral_webauthn_bridge(
     data: Option<String>,
 ) -> Result<String> {
     let lan = bridge_lan_mode();
-    let url = bridge_url();
+    let access_token = new_bridge_token();
+    let url = format!("{}#t={access_token}", bridge_url());
     let addr_str = bridge_addr();
 
     let (result_tx, result_rx) = oneshot::channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let state = Arc::new(LocalAuthState {
+        access_token,
+        allowed_origins: bridge_allowed_origins(),
         options: options.to_string(),
         mode: mode.to_string(),
         data,
@@ -2196,7 +2255,7 @@ async fn run_ephemeral_webauthn_bridge(
             }
         });
         eprintln!("🔐 LAN passkey bridge: {url}");
-        eprintln!("   Phone: open https://{}:{BRIDGE_PORT}/cert → install the cert → go back to /index.html", lan_host());
+        eprintln!("   Open exactly this link (it carries a one-time code after #).");
     } else {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
@@ -2225,7 +2284,14 @@ async fn run_ephemeral_webauthn_bridge(
     Ok(credential)
 }
 
-async fn get_challenge_handler(State(state): State<Arc<LocalAuthState>>) -> impl IntoResponse {
+async fn get_challenge_handler(
+    State(state): State<Arc<LocalAuthState>>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if let Err(reason) = check_bridge_request(&headers, &state.access_token, None) {
+        log::warn!("🚨 SECURITY: denied /challenge — {reason}");
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
     let body = serde_json::from_str::<serde_json::Value>(&state.options)
         .ok()
         .and_then(|mut v| {
@@ -2239,20 +2305,27 @@ async fn get_challenge_handler(State(state): State<Arc<LocalAuthState>>) -> impl
             serde_json::to_string(&v).ok()
         })
         .unwrap_or_else(|| state.options.clone());
-    ([(header::CONTENT_TYPE, "application/json")], body)
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 async fn verify_handler(
     State(state): State<Arc<LocalAuthState>>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if let Err(reason) =
+        check_bridge_request(&headers, &state.access_token, Some(&state.allowed_origins))
+    {
+        log::warn!("🚨 SECURITY: denied /verify — {reason}");
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
     if let Some(tx) = state.result_tx.lock().await.take() {
         let _ = tx.send(String::from_utf8(body.to_vec()).unwrap_or_default());
     }
     if let Some(tx) = state.shutdown_tx.lock().await.take() {
         let _ = tx.send(());
     }
-    (StatusCode::OK, "Passkey received. You may close this tab.")
+    (StatusCode::OK, "Passkey received. You may close this tab.").into_response()
 }
 
 // ===== Persistent approval bridge (LAN, SSE) =====
@@ -3161,5 +3234,67 @@ async fn bridge_submit_unseal(daemon_token: String, unseal_submit: String) -> Re
             DaemonResponse::Error { code, msg } => anyhow::bail!("{code}: {msg}"),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod bridge_gate_tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    fn h(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        for (k, v) in pairs {
+            m.insert(*k, HeaderValue::from_str(v).expect("value"));
+        }
+        m
+    }
+
+    #[test]
+    fn token_is_128_bit_base64url_and_unique() {
+        let a = new_bridge_token();
+        assert_eq!(a.len(), 22);
+        assert!(a
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert_ne!(a, new_bridge_token());
+    }
+
+    #[test]
+    fn challenge_requires_exact_token() {
+        let t = "abcdefghijklmnopqrstuv";
+        assert!(check_bridge_request(&h(&[]), t, None).is_err());
+        assert!(check_bridge_request(
+            &h(&[(BRIDGE_TOKEN_HEADER, "abcdefghijklmnopqrstuw")]),
+            t,
+            None
+        )
+        .is_err());
+        assert!(check_bridge_request(&h(&[(BRIDGE_TOKEN_HEADER, "abc")]), t, None).is_err());
+        assert!(check_bridge_request(&h(&[(BRIDGE_TOKEN_HEADER, t)]), t, None).is_ok());
+    }
+
+    #[test]
+    fn verify_requires_token_and_own_origin() {
+        let t = "abcdefghijklmnopqrstuv";
+        let allowed = vec!["https://airlock.example:8444".to_string()];
+        let ok = h(&[
+            (BRIDGE_TOKEN_HEADER, t),
+            ("origin", "https://airlock.example:8444"),
+        ]);
+        assert!(check_bridge_request(&ok, t, Some(&allowed)).is_ok());
+        let no_origin = h(&[(BRIDGE_TOKEN_HEADER, t)]);
+        assert!(check_bridge_request(&no_origin, t, Some(&allowed)).is_err());
+        let foreign = h(&[(BRIDGE_TOKEN_HEADER, t), ("origin", "https://evil.example")]);
+        assert!(check_bridge_request(&foreign, t, Some(&allowed)).is_err());
+        let no_token = h(&[("origin", "https://airlock.example:8444")]);
+        assert!(check_bridge_request(&no_token, t, Some(&allowed)).is_err());
+    }
+
+    #[test]
+    fn ct_eq_basics() {
+        assert!(ct_eq(b"abc", b"abc"));
+        assert!(!ct_eq(b"abc", b"abd"));
+        assert!(!ct_eq(b"abc", b"abcd"));
     }
 }

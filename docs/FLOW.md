@@ -133,6 +133,12 @@ airlock run my-server-pass -- expect -c '
 | `/events` `/approve/:id` `/secrets` `/seal/challenge` | **session** (only after passkey) | **12 h TTL** |
 | `/verify` `/seal/submit` | **daemon_token** (single-use, issued behind the session gate) | after use |
 
+- **The one-shot bridge** (`register-passkey`, `seal-prf`, `migrate`, `recover`…) has its own
+  gate: a random 128-bit code in the link after `#t=` (a fragment — it never reaches logs or
+  Referer), which the page sends back in the `X-Airlock-Bridge` header. `/challenge` and
+  `/verify` without the code → **403**; `/verify` also requires `Origin` = the bridge address.
+  Without it, in LAN mode (0.0.0.0) anyone on the network could read the challenge and send
+  the first answer.
 - All sensitive endpoints reject with **403** without a valid session.
 - The bridge binds to the **LAN interface** (not 0.0.0.0), with TLS and a private key of mode `0600`.
 - Sessions: 12 h, pruned on every check, persisted to disk (a restart does not log you out).

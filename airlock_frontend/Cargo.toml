@@ -36,6 +36,7 @@ features = [
   "console",
   "Response",
   "Headers",
+  "History",
   "Request",
   "RequestInit",
   "RequestCache",

@@ -79,7 +79,8 @@ Seal opens its own bridge on 8444 → stop the listener first:
 ```bash
 pkill -f 'bridge serve'
 AIRLOCK_LAN=1 airlock_cli admin seal-prf <alias> <ENV_KEY> --secret-type EnvVar
-# Other device: https://airlock.lan:8444/index.html → enter the value → Touch ID → SAVE the recovery code
+# Other device: open EXACTLY the link printed by seal-prf (https://…:8444/index.html#t=<code>)
+#               → enter the value → Touch ID → SAVE the recovery code (a bookmark without #t= gets 403)
 AIRLOCK_LAN=1 airlock_cli bridge serve &   # resume the listener
 ```
 
