@@ -26,3 +26,7 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Software authenticator for passkey registration tests; both crates are already in the
+# tree via webauthn-rs (no new supply-chain dependencies).
+openssl = "0.10"
+serde_cbor_2 = "0.13"

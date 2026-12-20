@@ -424,10 +424,25 @@ impl WebPush {
         log::info!("push: request #{request_id} → {n} devices");
     }
 
+    /// Security event from the daemon (e.g. `passkey_registered`). Sends only the event
+    /// kind from a known list — no alias and no details.
+    pub async fn notify_notice(&self, kind: &str) {
+        if !KNOWN_NOTICES.contains(&kind) {
+            log::warn!("push: unknown notice kind '{kind}' — skipped");
+            return;
+        }
+        let payload = serde_json::json!({ "notice": kind }).to_string();
+        let n = self.broadcast(payload.as_bytes(), "high").await;
+        log::info!("push: {kind} → {n} devices");
+    }
+
     pub async fn send_test(&self) -> usize {
         self.broadcast(br#"{"test":true}"#, "normal").await
     }
 }
+
+/// Security notice kinds the service worker knows how to show.
+const KNOWN_NOTICES: &[&str] = &["passkey_registered"];
 
 #[cfg(test)]
 mod tests {

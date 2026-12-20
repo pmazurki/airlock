@@ -104,7 +104,7 @@ airlock admin approve 42 --for 30m
 | `airlock admin approve <id> [--for <dur>]` | Approve a pending request |
 | `airlock admin status` | Show active approval sessions |
 | `airlock admin revoke [alias]` | Revoke approval sessions |
-| `airlock admin register-passkey <alias>` | Register additional passkey |
+| `airlock admin register-passkey <alias>` | Register additional passkey (must be confirmed with an existing passkey; every registration triggers a push notification) |
 | `airlock paths` | Show configuration paths |
 
 ## Architecture

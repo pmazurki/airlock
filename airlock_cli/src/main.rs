@@ -409,7 +409,8 @@ async fn handle_run(args: RunArgs) -> Result<()> {
                     | DaemonResponse::SessionList { .. }
                     | DaemonResponse::OpRefList { .. }
             | DaemonResponse::KeychainRefList { .. }
-                    | DaemonResponse::Event { .. } => {}
+                    | DaemonResponse::Event { .. }
+            | DaemonResponse::Notice { .. } => {}
                     DaemonResponse::Error { code, msg } => {
                         anyhow::bail!(format_daemon_error(code, &msg));
                     }
@@ -525,7 +526,8 @@ async fn handle_approve(request_id: u64, ttl: Option<String>) -> Result<()> {
             | DaemonResponse::SessionList { .. }
             | DaemonResponse::OpRefList { .. }
             | DaemonResponse::KeychainRefList { .. }
-            | DaemonResponse::Event { .. } => {}
+            | DaemonResponse::Event { .. }
+            | DaemonResponse::Notice { .. } => {}
         }
     }
 }
@@ -1182,19 +1184,26 @@ async fn handle_register_passkey(alias: String, prf: bool) -> Result<()> {
                 token,
                 options,
                 mode,
-                ..
+                data,
             } => {
                 eprintln!("{label}");
                 let credential =
-                    run_ephemeral_webauthn_bridge(&label, &options, &mode, None).await?;
+                    run_ephemeral_webauthn_bridge(&label, &options, &mode, data).await?;
+                // Another passkey: first an assertion with an existing one (register-auth),
+                // only then does the daemon issue the actual registration challenge.
+                let (command, field) = if mode == "register-auth" {
+                    ("authorize_passkey_registration", "assertion")
+                } else {
+                    ("complete_passkey_registration", "credential")
+                };
                 let payload = serde_json::json!({
                     "token": token,
-                    "credential": credential,
+                    field: credential,
                 })
                 .to_string()
                 .into_bytes();
                 let finish = ClientRequest::AdminAction {
-                    command: "complete_passkey_registration".into(),
+                    command: command.into(),
                     payload,
                 };
                 send_request(&mut stream, &finish).await?;
@@ -1213,7 +1222,8 @@ async fn handle_register_passkey(alias: String, prf: bool) -> Result<()> {
             | DaemonResponse::SessionList { .. }
             | DaemonResponse::OpRefList { .. }
             | DaemonResponse::KeychainRefList { .. }
-            | DaemonResponse::Event { .. } => {}
+            | DaemonResponse::Event { .. }
+            | DaemonResponse::Notice { .. } => {}
         }
     }
 }
@@ -2441,6 +2451,12 @@ async fn handle_bridge_serve() -> Result<()> {
                                     tokio::spawn(
                                         async move { wp.notify_request(request_id).await },
                                     );
+                                }
+                            }
+                            Ok(DaemonResponse::Notice { kind }) => {
+                                log::warn!("🔐 security notice from daemon: {kind}");
+                                if let Some(wp) = push_for_events.clone() {
+                                    tokio::spawn(async move { wp.notify_notice(&kind).await });
                                 }
                             }
                             Ok(_) => {}

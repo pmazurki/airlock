@@ -58,6 +58,13 @@ impl PasskeyManager {
                 allow_list.push(passkey);
             }
         }
+        // In webauthn-rs an empty allow list is an "any passkey" (discoverable) challenge,
+        // not an error. Without a single readable passkey we refuse outright.
+        anyhow::ensure!(
+            !allow_list.is_empty(),
+            "no usable passkeys registered ({} unreadable)",
+            authenticators.len()
+        );
         let (challenge, state) = self.webauthn.start_passkey_authentication(&allow_list)?;
         Ok((challenge, state))
     }

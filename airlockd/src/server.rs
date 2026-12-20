@@ -46,6 +46,21 @@ pub(crate) struct PasskeyRegistrationSession {
     state: PasskeyRegistration,
 }
 
+/// Adding another passkey waits for an assertion (UV) with one already registered.
+/// Without it an agent running as the same uid could register its own passkey (audit C1).
+pub(crate) struct PendingRegistrationAuth {
+    alias: String,
+    prf: bool,
+    state: PasskeyAuthentication,
+    created: Instant,
+}
+
+/// How long the challenge confirming a new passkey registration stays valid.
+const REGISTRATION_AUTH_TTL: Duration = Duration::from_secs(300);
+
+/// Rodzaj powiadomienia (push) o dodaniu passkeya — patrz `DaemonState::notices_tx`.
+pub(crate) const NOTICE_PASSKEY_REGISTERED: &str = "passkey_registered";
+
 pub(crate) struct PasskeyAuthenticationSession {
     request_id: u64,
     state: PasskeyAuthentication,
@@ -104,6 +119,7 @@ pub struct DaemonState {
     pub sessions: HashMap<SessionKey, Instant>,
     pub next_request_id: u64,
     pub(crate) passkey_registrations: HashMap<String, PasskeyRegistrationSession>,
+    pub(crate) pending_registration_auth: HashMap<String, PendingRegistrationAuth>,
     pub(crate) passkey_authentications: HashMap<String, PasskeyAuthenticationSession>,
     pub(crate) pending_seals: HashMap<String, PendingSeal>,
     pub(crate) pending_unseals: HashMap<String, PendingUnseal>,
@@ -116,6 +132,8 @@ pub struct DaemonState {
     pub(crate) events_tx: broadcast::Sender<(u64, String, String)>,
     /// In-flight passkey login challenges (bridge `login_challenge` → `login_verify`).
     pub(crate) login_sessions: HashMap<String, PasskeyAuthentication>,
+    /// Security events (e.g. a passkey added) for `subscribe_events` → push.
+    pub(crate) notices_tx: broadcast::Sender<String>,
 }
 
 impl DaemonState {
@@ -137,6 +155,7 @@ impl DaemonState {
             sessions: HashMap::new(),
             next_request_id: 1,
             passkey_registrations: HashMap::new(),
+            pending_registration_auth: HashMap::new(),
             passkey_authentications: HashMap::new(),
             pending_seals: HashMap::new(),
             pending_unseals: HashMap::new(),
@@ -145,6 +164,7 @@ impl DaemonState {
             generated: HashMap::new(),
             events_tx: broadcast::channel(64).0,
             login_sessions: HashMap::new(),
+            notices_tx: broadcast::channel(16).0,
         }
     }
 }
@@ -557,7 +577,7 @@ async fn reject_foreign_uid(
 ) -> bool {
     let allowed = state.lock().await.target_uid.as_raw();
     if uid != 0 && uid != allowed {
-        warn!("export/import rejected for uid {uid}");
+        warn!("admin action rejected for uid {uid}");
         let _ = response_tx
             .send(DaemonResponse::Error {
                 code: 403,
@@ -567,6 +587,180 @@ async fn reject_foreign_uid(
         return true;
     }
     false
+}
+
+/// `register_passkey` {"alias", "prf"}.
+/// The first passkey (empty vault) registers immediately — that is the owner bootstrap.
+/// Every later one first needs an assertion (UV) with an existing passkey: the daemon
+/// replies with a `Challenge` in `register-auth` mode, and the registration challenge is
+/// issued only by `authorize_passkey_registration` after successful verification.
+async fn handle_register_passkey(
+    payload: Vec<u8>,
+    state: Arc<Mutex<DaemonState>>,
+    manager: &PasskeyManager,
+    response_tx: Sender<DaemonResponse>,
+    uid: u32,
+) -> Result<()> {
+    if reject_foreign_uid(&state, &response_tx, uid).await {
+        return Ok(());
+    }
+    let req: serde_json::Value = serde_json::from_slice(&payload)
+        .map_err(|_| anyhow!("payload must be JSON {{\"alias\": \"...\"}}"))?;
+    let alias = req
+        .get("alias")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("missing alias field"))?
+        .to_string();
+    let request_prf = req.get("prf").and_then(|v| v.as_bool()).unwrap_or(false);
+    let existing = state
+        .lock()
+        .await
+        .vault
+        .list_authenticators()
+        .map_err(|e| anyhow!(e))?;
+    if existing.is_empty() {
+        info!("first passkey registration for alias '{alias}' prf={request_prf}");
+        return send_registration_challenge(&state, manager, &response_tx, alias, request_prf)
+            .await;
+    }
+    info!(
+        "passkey registration for alias '{alias}' prf={request_prf} — requires an existing passkey"
+    );
+    // When no stored record is a readable passkey, start_authentication fails —
+    // registration is then blocked, not open.
+    let (challenge, auth_state) = match manager.start_authentication(&existing) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("cannot build registration authorization challenge: {e}");
+            let _ = response_tx
+                .send(DaemonResponse::Error {
+                    code: 500,
+                    msg: "cannot verify an existing passkey; registration refused".into(),
+                })
+                .await;
+            return Ok(());
+        }
+    };
+    let token = Uuid::new_v4().to_string();
+    {
+        let mut guard = state.lock().await;
+        guard
+            .pending_registration_auth
+            .retain(|_, p| p.created.elapsed() < REGISTRATION_AUTH_TTL);
+        guard.pending_registration_auth.insert(
+            token.clone(),
+            PendingRegistrationAuth {
+                alias: alias.clone(),
+                prf: request_prf,
+                state: auth_state,
+                created: Instant::now(),
+            },
+        );
+    }
+    let options = serde_json::to_string(&challenge)?;
+    let data = serde_json::json!({ "alias": alias }).to_string();
+    let _ = response_tx
+        .send(DaemonResponse::Challenge {
+            label: "Confirm adding a new AIRLOCK passkey with an existing one".into(),
+            token,
+            options,
+            mode: "register-auth".into(),
+            data: Some(data),
+        })
+        .await;
+    Ok(())
+}
+
+/// `authorize_passkey_registration` {"token", "assertion"}: verifies the assertion made
+/// with an existing passkey and only then issues the registration challenge. The token is
+/// single-use — a failed attempt consumes it too.
+async fn handle_authorize_passkey_registration(
+    payload: Vec<u8>,
+    state: Arc<Mutex<DaemonState>>,
+    manager: &PasskeyManager,
+    response_tx: Sender<DaemonResponse>,
+    uid: u32,
+) -> Result<()> {
+    if reject_foreign_uid(&state, &response_tx, uid).await {
+        return Ok(());
+    }
+    let req: serde_json::Value = serde_json::from_slice(&payload)
+        .map_err(|_| anyhow!("payload must include token and assertion"))?;
+    let token = req
+        .get("token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("missing token field"))?;
+    let assertion = req
+        .get("assertion")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("missing assertion field"))?;
+    let pending = state.lock().await.pending_registration_auth.remove(token);
+    let Some(pending) = pending.filter(|p| p.created.elapsed() < REGISTRATION_AUTH_TTL) else {
+        let _ = response_tx
+            .send(DaemonResponse::Error {
+                code: 404,
+                msg: "registration authorization not found or expired".into(),
+            })
+            .await;
+        return Ok(());
+    };
+    if let Err(e) = manager.finish_authentication(assertion, &pending.state) {
+        warn!(
+            "passkey registration for alias '{}' refused: existing passkey not verified: {e}",
+            pending.alias
+        );
+        let _ = response_tx
+            .send(DaemonResponse::Error {
+                code: 401,
+                msg: format!("existing passkey not verified: {e}"),
+            })
+            .await;
+        return Ok(());
+    }
+    info!(
+        "existing passkey verified — issuing registration challenge for alias '{}'",
+        pending.alias
+    );
+    send_registration_challenge(&state, manager, &response_tx, pending.alias, pending.prf).await
+}
+
+async fn send_registration_challenge(
+    state: &Arc<Mutex<DaemonState>>,
+    manager: &PasskeyManager,
+    response_tx: &Sender<DaemonResponse>,
+    alias: String,
+    request_prf: bool,
+) -> Result<()> {
+    let (challenge, reg_state) = manager.start_registration(&alias, &alias)?;
+    let token = Uuid::new_v4().to_string();
+    state.lock().await.passkey_registrations.insert(
+        token.clone(),
+        PasskeyRegistrationSession {
+            alias,
+            state: reg_state,
+        },
+    );
+    let raw_options = serde_json::to_string(&challenge)?;
+    let options = if request_prf {
+        augment_options_request_prf(&raw_options).unwrap_or(raw_options)
+    } else {
+        raw_options
+    };
+    let mode = if request_prf {
+        "register-prf"
+    } else {
+        "register"
+    };
+    let _ = response_tx
+        .send(DaemonResponse::Challenge {
+            label: "Register AIRLOCK passkey".into(),
+            token,
+            options,
+            mode: mode.into(),
+            data: None,
+        })
+        .await;
+    Ok(())
 }
 
 /// `export_secrets` {"aliases": [..]} (empty list = whole vault).
@@ -1141,9 +1335,9 @@ async fn handle_admin_action(
                     .await;
                 return Ok(());
             }
-            let mut rx = {
+            let (mut rx, mut notices) = {
                 let guard = state.lock().await;
-                guard.events_tx.subscribe()
+                (guard.events_tx.subscribe(), guard.notices_tx.subscribe())
             };
             // Replay currently-pending requests so a fresh listener sees outstanding ones.
             {
@@ -1159,22 +1353,37 @@ async fn handle_admin_action(
                 }
             }
             loop {
-                match rx.recv().await {
-                    Ok((request_id, alias, command)) => {
-                        if response_tx
-                            .send(DaemonResponse::Event {
-                                request_id,
-                                alias,
-                                command,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
+                tokio::select! {
+                    ev = rx.recv() => match ev {
+                        Ok((request_id, alias, command)) => {
+                            if response_tx
+                                .send(DaemonResponse::Event {
+                                    request_id,
+                                    alias,
+                                    command,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                    notice = notices.recv() => match notice {
+                        Ok(kind) => {
+                            if response_tx
+                                .send(DaemonResponse::Notice { kind })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
                 }
             }
             return Ok(());
@@ -1554,46 +1763,20 @@ async fn handle_admin_action(
                     .await;
                 return Ok(());
             };
-            let req: serde_json::Value = serde_json::from_slice(&payload)
-                .map_err(|_| anyhow!("payload must be JSON {{\"alias\": \"...\"}}"))?;
-            let alias = req
-                .get("alias")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("missing alias field"))?;
-            let request_prf = req.get("prf").and_then(|v| v.as_bool()).unwrap_or(false);
-            info!("passkey registration requested for alias '{alias}' prf={request_prf}");
-            let (challenge, reg_state) = manager.start_registration(alias, alias)?;
-            let token = Uuid::new_v4().to_string();
-            {
-                let mut guard = state.lock().await;
-                guard.passkey_registrations.insert(
-                    token.clone(),
-                    PasskeyRegistrationSession {
-                        alias: alias.to_string(),
-                        state: reg_state,
-                    },
-                );
-            }
-            let raw_options = serde_json::to_string(&challenge)?;
-            let options = if request_prf {
-                augment_options_request_prf(&raw_options).unwrap_or(raw_options)
-            } else {
-                raw_options
+            handle_register_passkey(payload, state, &manager, response_tx, uid).await?;
+        }
+        "authorize_passkey_registration" => {
+            let Some(manager) = passkey else {
+                let _ = response_tx
+                    .send(DaemonResponse::Error {
+                        code: 501,
+                        msg: "passkey service disabled".into(),
+                    })
+                    .await;
+                return Ok(());
             };
-            let mode = if request_prf {
-                "register-prf"
-            } else {
-                "register"
-            };
-            let _ = response_tx
-                .send(DaemonResponse::Challenge {
-                    label: "Register AIRLOCK passkey".into(),
-                    token,
-                    options,
-                    mode: mode.into(),
-                    data: None,
-                })
-                .await;
+            handle_authorize_passkey_registration(payload, state, &manager, response_tx, uid)
+                .await?;
         }
         "complete_passkey_registration" => {
             let Some(manager) = passkey else {
@@ -1659,6 +1842,12 @@ async fn handle_admin_action(
                 }
             }
             info!("passkey registered for alias '{}'", record.alias);
+            {
+                // Every registration → push to all devices: if it was not the owner, they learn
+                // about it at once (the passkey itself does not say who added it).
+                let guard = state.lock().await;
+                let _ = guard.notices_tx.send(NOTICE_PASSKEY_REGISTERED.into());
+            }
             let _ = response_tx
                 .send(DaemonResponse::Ok {
                     message: if is_prf_capable {
@@ -3542,5 +3731,436 @@ mod session_length_tests {
     #[test]
     fn default_maximum_is_eight_hours() {
         assert_eq!(DEFAULT_MAX_SESSION.as_secs(), 8 * 3600);
+    }
+}
+
+#[cfg(test)]
+mod passkey_registration_tests {
+    //! Audit C1: another passkey only after an assertion with an existing one. The tests run
+    //! real WebAuthn ceremonies (webauthn-rs) with a software P-256 authenticator.
+    use super::*;
+    use openssl::{
+        bn::BigNumContext,
+        ec::{EcGroup, EcKey, PointConversionForm},
+        hash::MessageDigest,
+        nid::Nid,
+        pkey::{PKey, Private},
+        sha::sha256,
+        sign::Signer,
+    };
+    use serde_cbor_2::Value as Cbor;
+    use std::collections::BTreeMap;
+
+    const MASTER: &str = "test-master-key-0123456789";
+    const RP_ID: &str = "localhost";
+    const ORIGIN: &str = "https://localhost:8444";
+
+    fn b64(b: &[u8]) -> String {
+        URL_SAFE_NO_PAD.encode(b)
+    }
+
+    fn state_in(dir: &Path) -> Arc<Mutex<DaemonState>> {
+        let vault = Vault::new_with_key(dir.join("airlock.db"), MASTER).expect("vault");
+        Arc::new(Mutex::new(DaemonState::new(
+            vault,
+            MASTER.into(),
+            "tester".into(),
+            nix::unistd::getuid(),
+            nix::unistd::getgid(),
+        )))
+    }
+
+    fn manager() -> Arc<PasskeyManager> {
+        Arc::new(PasskeyManager::new(RP_ID, ORIGIN).expect("manager"))
+    }
+
+    struct SoftKey {
+        key: PKey<Private>,
+        cred_id: Vec<u8>,
+    }
+
+    impl SoftKey {
+        fn new(tag: u8) -> Self {
+            let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).expect("group");
+            let ec = EcKey::generate(&group).expect("ec");
+            Self {
+                key: PKey::from_ec_key(ec).expect("pkey"),
+                cred_id: vec![tag; 16],
+            }
+        }
+
+        fn cose_key(&self) -> Vec<u8> {
+            let ec = self.key.ec_key().expect("ec");
+            let mut ctx = BigNumContext::new().expect("ctx");
+            let pt = ec
+                .public_key()
+                .to_bytes(ec.group(), PointConversionForm::UNCOMPRESSED, &mut ctx)
+                .expect("point");
+            let mut m = BTreeMap::new();
+            m.insert(Cbor::Integer(1), Cbor::Integer(2)); // kty: EC2
+            m.insert(Cbor::Integer(3), Cbor::Integer(-7)); // alg: ES256
+            m.insert(Cbor::Integer(-1), Cbor::Integer(1)); // crv: P-256
+            m.insert(Cbor::Integer(-2), Cbor::Bytes(pt[1..33].to_vec()));
+            m.insert(Cbor::Integer(-3), Cbor::Bytes(pt[33..65].to_vec()));
+            serde_cbor_2::to_vec(&Cbor::Map(m)).expect("cose")
+        }
+
+        fn client_data(kind: &str, options: &str) -> Vec<u8> {
+            let v: serde_json::Value = serde_json::from_str(options).expect("options");
+            let challenge = v["publicKey"]["challenge"].as_str().expect("challenge");
+            serde_json::json!({
+                "type": kind, "challenge": challenge, "origin": ORIGIN, "crossOrigin": false
+            })
+            .to_string()
+            .into_bytes()
+        }
+
+        /// `navigator.credentials.create()` — atestacja "none", UP+UV.
+        fn create(&self, options: &str) -> String {
+            let cdj = Self::client_data("webauthn.create", options);
+            let mut auth = sha256(RP_ID.as_bytes()).to_vec();
+            auth.push(0x01 | 0x04 | 0x40); // UP | UV | AT
+            auth.extend_from_slice(&0u32.to_be_bytes());
+            auth.extend_from_slice(&[0u8; 16]); // AAGUID
+            auth.extend_from_slice(&(self.cred_id.len() as u16).to_be_bytes());
+            auth.extend_from_slice(&self.cred_id);
+            auth.extend_from_slice(&self.cose_key());
+            let mut att = BTreeMap::new();
+            att.insert(Cbor::Text("fmt".into()), Cbor::Text("none".into()));
+            att.insert(Cbor::Text("attStmt".into()), Cbor::Map(BTreeMap::new()));
+            att.insert(Cbor::Text("authData".into()), Cbor::Bytes(auth));
+            let att = serde_cbor_2::to_vec(&Cbor::Map(att)).expect("att");
+            serde_json::json!({
+                "id": b64(&self.cred_id), "rawId": b64(&self.cred_id), "type": "public-key",
+                "extensions": {},
+                "response": {"attestationObject": b64(&att), "clientDataJSON": b64(&cdj)}
+            })
+            .to_string()
+        }
+
+        /// `navigator.credentials.get()` — podpis ES256 nad authData ‖ SHA-256(clientDataJSON).
+        fn get(&self, options: &str, counter: u32) -> String {
+            let cdj = Self::client_data("webauthn.get", options);
+            let mut auth = sha256(RP_ID.as_bytes()).to_vec();
+            auth.push(0x01 | 0x04); // UP | UV
+            auth.extend_from_slice(&counter.to_be_bytes());
+            let mut signer = Signer::new(MessageDigest::sha256(), &self.key).expect("signer");
+            signer.update(&auth).expect("upd");
+            signer.update(&sha256(&cdj)).expect("upd");
+            let sig = signer.sign_to_vec().expect("sign");
+            serde_json::json!({
+                "id": b64(&self.cred_id), "rawId": b64(&self.cred_id), "type": "public-key",
+                "extensions": {},
+                "response": {"authenticatorData": b64(&auth), "clientDataJSON": b64(&cdj),
+                             "signature": b64(&sig), "userHandle": null}
+            })
+            .to_string()
+        }
+    }
+
+    async fn call(
+        state: &Arc<Mutex<DaemonState>>,
+        mgr: &Arc<PasskeyManager>,
+        command: &str,
+        payload: serde_json::Value,
+        uid: u32,
+    ) -> DaemonResponse {
+        let (tx, mut rx) = mpsc::channel(8);
+        handle_admin_action(
+            command.into(),
+            payload.to_string().into_bytes(),
+            state.clone(),
+            Some(mgr.clone()),
+            tx,
+            uid,
+        )
+        .await
+        .expect("handled");
+        rx.recv().await.expect("response")
+    }
+
+    fn challenge(r: DaemonResponse) -> (String, String, String) {
+        match r {
+            DaemonResponse::Challenge {
+                token,
+                options,
+                mode,
+                ..
+            } => (token, options, mode),
+            other => panic!("expected Challenge, got {other:?}"),
+        }
+    }
+
+    fn error_code(r: DaemonResponse) -> u16 {
+        match r {
+            DaemonResponse::Error { code, .. } => code,
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    /// Rejestruje pierwszy passkey (bootstrap na pustym sejfie).
+    async fn bootstrap(state: &Arc<Mutex<DaemonState>>, mgr: &Arc<PasskeyManager>, key: &SoftKey) {
+        let uid = nix::unistd::getuid().as_raw();
+        let r = call(
+            state,
+            mgr,
+            "register_passkey",
+            serde_json::json!({"alias": "owner"}),
+            uid,
+        )
+        .await;
+        let (token, options, mode) = challenge(r);
+        assert_eq!(mode, "register", "pierwszy passkey bez dodatkowego kroku");
+        let r = call(
+            state,
+            mgr,
+            "complete_passkey_registration",
+            serde_json::json!({"token": token, "credential": key.create(&options)}),
+            uid,
+        )
+        .await;
+        assert!(matches!(r, DaemonResponse::Ok { .. }), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn second_passkey_requires_existing_one() {
+        let d = tempfile::tempdir().expect("tmp");
+        let st = state_in(d.path());
+        let mgr = manager();
+        let uid = nix::unistd::getuid().as_raw();
+        let owner = SoftKey::new(1);
+        let mut notices = st.lock().await.notices_tx.subscribe();
+        bootstrap(&st, &mgr, &owner).await;
+        assert_eq!(
+            notices.try_recv().ok().as_deref(),
+            Some(NOTICE_PASSKEY_REGISTERED)
+        );
+
+        // The agent asks to register — it only gets a request for an existing passkey.
+        let r = call(
+            &st,
+            &mgr,
+            "register_passkey",
+            serde_json::json!({"alias": "agent"}),
+            uid,
+        )
+        .await;
+        let (auth_token, auth_options, mode) = challenge(r);
+        assert_eq!(mode, "register-auth");
+        assert!(
+            st.lock().await.passkey_registrations.is_empty(),
+            "no registration challenge before the assertion"
+        );
+
+        // The owner confirms with an existing passkey → only now the registration challenge.
+        let r = call(
+            &st,
+            &mgr,
+            "authorize_passkey_registration",
+            serde_json::json!({"token": auth_token, "assertion": owner.get(&auth_options, 1)}),
+            uid,
+        )
+        .await;
+        let (reg_token, reg_options, mode) = challenge(r);
+        assert_eq!(mode, "register");
+        let second = SoftKey::new(2);
+        let r = call(
+            &st,
+            &mgr,
+            "complete_passkey_registration",
+            serde_json::json!({"token": reg_token, "credential": second.create(&reg_options)}),
+            uid,
+        )
+        .await;
+        assert!(matches!(r, DaemonResponse::Ok { .. }), "{r:?}");
+        assert_eq!(
+            st.lock()
+                .await
+                .vault
+                .list_authenticators()
+                .expect("list")
+                .len(),
+            2
+        );
+        assert_eq!(
+            notices.try_recv().ok().as_deref(),
+            Some(NOTICE_PASSKEY_REGISTERED)
+        );
+
+        // Ten sam token drugi raz — jednorazowy.
+        let r = call(
+            &st,
+            &mgr,
+            "authorize_passkey_registration",
+            serde_json::json!({"token": auth_token, "assertion": owner.get(&auth_options, 2)}),
+            uid,
+        )
+        .await;
+        assert_eq!(error_code(r), 404);
+    }
+
+    #[tokio::test]
+    async fn foreign_passkey_assertion_is_refused() {
+        let d = tempfile::tempdir().expect("tmp");
+        let st = state_in(d.path());
+        let mgr = manager();
+        let uid = nix::unistd::getuid().as_raw();
+        bootstrap(&st, &mgr, &SoftKey::new(1)).await;
+
+        let r = call(
+            &st,
+            &mgr,
+            "register_passkey",
+            serde_json::json!({"alias": "agent"}),
+            uid,
+        )
+        .await;
+        let (token, options, _) = challenge(r);
+        // The agent signs with its own, unregistered key.
+        let intruder = SoftKey::new(9);
+        let r = call(
+            &st,
+            &mgr,
+            "authorize_passkey_registration",
+            serde_json::json!({"token": token, "assertion": intruder.get(&options, 1)}),
+            uid,
+        )
+        .await;
+        assert_eq!(error_code(r), 401);
+        let g = st.lock().await;
+        assert!(g.passkey_registrations.is_empty());
+        assert!(
+            g.pending_registration_auth.is_empty(),
+            "a failed attempt consumes the token"
+        );
+        assert_eq!(g.vault.list_authenticators().expect("list").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_authorization_is_refused() {
+        let d = tempfile::tempdir().expect("tmp");
+        let st = state_in(d.path());
+        let mgr = manager();
+        let uid = nix::unistd::getuid().as_raw();
+        let owner = SoftKey::new(1);
+        bootstrap(&st, &mgr, &owner).await;
+        let r = call(
+            &st,
+            &mgr,
+            "register_passkey",
+            serde_json::json!({"alias": "x"}),
+            uid,
+        )
+        .await;
+        let (token, options, _) = challenge(r);
+        {
+            let mut g = st.lock().await;
+            let p = g
+                .pending_registration_auth
+                .get_mut(&token)
+                .expect("pending");
+            p.created = Instant::now()
+                .checked_sub(REGISTRATION_AUTH_TTL + Duration::from_secs(1))
+                .expect("instant");
+        }
+        let r = call(
+            &st,
+            &mgr,
+            "authorize_passkey_registration",
+            serde_json::json!({"token": token, "assertion": owner.get(&options, 1)}),
+            uid,
+        )
+        .await;
+        assert_eq!(error_code(r), 404);
+        assert!(st.lock().await.passkey_registrations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_existing_record_blocks_registration() {
+        let d = tempfile::tempdir().expect("tmp");
+        let st = state_in(d.path());
+        let mgr = manager();
+        let uid = nix::unistd::getuid().as_raw();
+        {
+            let g = st.lock().await;
+            let rec = airlock_core::auth::AuthenticatorRecord {
+                alias: "broken".into(),
+                credential_id: vec![7; 16],
+                public_key: b"not a passkey".to_vec(),
+                user_handle: Vec::new(),
+                sign_count: 0,
+            };
+            g.vault.store_authenticator(&rec).expect("store");
+        }
+        let r = call(
+            &st,
+            &mgr,
+            "register_passkey",
+            serde_json::json!({"alias": "a"}),
+            uid,
+        )
+        .await;
+        assert_eq!(error_code(r), 500, "closed, not open");
+        assert!(st.lock().await.passkey_registrations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn foreign_uid_cannot_register() {
+        let d = tempfile::tempdir().expect("tmp");
+        let st = state_in(d.path());
+        let mgr = manager();
+        let foreign = nix::unistd::getuid().as_raw().wrapping_add(4242);
+        let r = call(
+            &st,
+            &mgr,
+            "register_passkey",
+            serde_json::json!({"alias": "a"}),
+            foreign,
+        )
+        .await;
+        assert_eq!(error_code(r), 403);
+        let r = call(
+            &st,
+            &mgr,
+            "authorize_passkey_registration",
+            serde_json::json!({"token": "t", "assertion": "{}"}),
+            foreign,
+        )
+        .await;
+        assert_eq!(error_code(r), 403);
+        assert!(st.lock().await.passkey_registrations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn subscribe_events_relays_notices() {
+        let d = tempfile::tempdir().expect("tmp");
+        let st = state_in(d.path());
+        let uid = nix::unistd::getuid().as_raw();
+        let (tx, mut rx) = mpsc::channel(8);
+        let h = tokio::spawn(handle_admin_action(
+            "subscribe_events".into(),
+            Vec::new(),
+            st.clone(),
+            None,
+            tx,
+            uid,
+        ));
+        // The subscription starts in a task — retry until the receiver exists.
+        loop {
+            if st.lock().await.notices_tx.receiver_count() > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let _ = st
+            .lock()
+            .await
+            .notices_tx
+            .send(NOTICE_PASSKEY_REGISTERED.into());
+        match rx.recv().await.expect("notice") {
+            DaemonResponse::Notice { kind } => assert_eq!(kind, NOTICE_PASSKEY_REGISTERED),
+            other => panic!("expected Notice, got {other:?}"),
+        }
+        h.abort();
     }
 }

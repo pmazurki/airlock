@@ -38,6 +38,11 @@ pub enum DaemonResponse {
         #[serde(default)]
         command: String,
     },
+    /// Streamed to a `subscribe_events` client for security-relevant changes
+    /// (e.g. `passkey_registered`), so the bridge can push a notification.
+    Notice {
+        kind: String,
+    },
     Challenge {
         label: String,
         token: String,

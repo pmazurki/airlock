@@ -193,6 +193,44 @@ async fn run_inner(
         return run_add_prf_wrap_mode(&window, &document, &body, &json, options).await;
     }
 
+    // Another passkey: a clear warning and an explicit button before the request for an
+    // existing passkey — so it cannot be mistaken for a login.
+    if mode == "register-auth" {
+        let alias = js_sys::Reflect::get(&json, &JsValue::from_str("data"))
+            .ok()
+            .and_then(|d| js_sys::Reflect::get(&d, &JsValue::from_str("alias")).ok())
+            .and_then(|a| a.as_string())
+            .unwrap_or_default();
+        let alias = html_escape(&alias);
+        let (title, lead, warn, btn) = if prefers_polish(&window) {
+            (
+                "Dodać nowy passkey?",
+                "Ktoś na tym komputerze chce dodać do Airlocka passkey o nazwie",
+                "Nowy passkey będzie mógł zatwierdzać prośby i odblokowywać sekrety. \
+                 Jeśli to nie Ty, zamknij tę kartę.",
+                "Potwierdź obecnym passkeyem — Touch ID",
+            )
+        } else {
+            (
+                "Add a new passkey?",
+                "Someone on this computer wants to add a passkey to Airlock named",
+                "The new passkey will be able to approve requests and unlock secrets. \
+                 If this wasn't you, close this tab.",
+                "Confirm with your current passkey — Touch ID",
+            )
+        };
+        set_html(
+            &body,
+            &format!(
+                "<div class='card'><div class='center'><div class='big-ico bad'><i class='ic ic-key'></i></div>\
+                 <h2>{title}</h2><p class='lead'>{lead} <b>{alias}</b>.</p>\
+                 <p class='lead t-danger'>{warn}</p>\
+                 <button id='register-auth-go' class='btn'>{btn}</button></div></div>"
+            ),
+        );
+        wait_choice(&document, &["register-auth-go"]).await?;
+    }
+
     set_html(
         &body,
         "<div class='center'><div class='spinner'></div><p class='lead'>Use Touch ID</p></div>",
@@ -873,6 +911,21 @@ fn build_assertion_json(cred: &JsValue) -> Result<serde_json::Value, JsValue> {
 }
 
 // --- UI: helpers ---
+
+/// Whether the device's first supported language is Polish (otherwise English).
+fn prefers_polish(window: &web_sys::Window) -> bool {
+    let langs = window.navigator().languages();
+    for l in langs.iter() {
+        let base = l.as_string().unwrap_or_default().to_lowercase();
+        let base = base.split('-').next().unwrap_or_default().to_string();
+        match base.as_str() {
+            "pl" => return true,
+            "en" => return false,
+            _ => {}
+        }
+    }
+    false
+}
 
 /// Biometrics label: on iPhone/iPad the passkey is unlocked by Face ID, on a Mac by Touch ID.
 /// iPadOS identifies itself as "Macintosh" — the touch screen tells it apart.

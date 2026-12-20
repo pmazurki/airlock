@@ -16,12 +16,16 @@ const STRINGS = {
     body: "An agent is waiting for your approval. Open Airlock to review the command.",
     testTitle: "Notifications are on",
     testBody: "Airlock will let you know when an agent asks for a secret.",
+    passkeyTitle: "New passkey added",
+    passkeyBody: "A passkey was just added to Airlock. If this wasn't you, remove it and check your vault.",
   },
   pl: {
     title: "Prośba o dostęp",
     body: "Agent czeka na Twoje zatwierdzenie. Otwórz Airlock, żeby sprawdzić polecenie.",
     testTitle: "Powiadomienia włączone",
     testBody: "Airlock da znać, gdy agent poprosi o sekret.",
+    passkeyTitle: "Dodano nowy passkey",
+    passkeyBody: "Do Airlocka właśnie dodano passkey. Jeśli to nie Ty, usuń go i sprawdź sejf.",
   },
 };
 
@@ -53,6 +57,10 @@ self.addEventListener("push", (e) => {
     title = t.testTitle;
     body = t.testBody;
     tag = "airlock-test";
+  } else if (data && data.notice === "passkey_registered") {
+    title = t.passkeyTitle;
+    body = t.passkeyBody;
+    tag = "airlock-passkey-" + Date.now();
   } else if (data && Number.isSafeInteger(data.id) && data.id >= 0) {
     title = t.title + " #" + data.id;
     tag = "req-" + data.id;
